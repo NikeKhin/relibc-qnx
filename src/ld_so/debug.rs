@@ -2,6 +2,8 @@ use crate::{c_str::CStr, platform::types::c_char};
 use alloc::boxed::Box;
 use core::ptr;
 
+// TODO: use libredox structs instead?
+
 #[repr(C)]
 pub enum RTLDState {
     /// Mapping change is complete.
@@ -106,6 +108,11 @@ struct LinkMap {
     l_ld: usize,
     l_next: *mut LinkMap,
     l_prev: *mut LinkMap,
+
+    // these are internally known to procmgr
+    l_symtab: usize,
+    l_symtab_count: usize,
+    l_strtab: usize,
 }
 
 impl LinkMap {
@@ -116,6 +123,9 @@ impl LinkMap {
             l_ld: 0,
             l_next: ptr::null_mut(),
             l_prev: ptr::null_mut(),
+            l_symtab: 0,
+            l_symtab_count: 0,
+            l_strtab: 0,
         });
         Box::into_raw(map)
     }
@@ -156,6 +166,15 @@ pub struct LinkMapGuard(*mut LinkMap);
 unsafe impl Send for LinkMapGuard {}
 unsafe impl Sync for LinkMapGuard {}
 
+impl LinkMapGuard {
+    pub unsafe fn add_symtab(&self, l_symtab: usize, l_symtab_count: usize, l_strtab: usize) {
+        let node = unsafe { &mut *self.0 };
+        node.l_symtab = l_symtab;
+        node.l_symtab_count = l_symtab_count;
+        node.l_strtab = l_strtab;
+    }
+}
+
 impl Drop for LinkMapGuard {
     fn drop(&mut self) {
         if self.0.is_null() {
@@ -169,6 +188,21 @@ impl Drop for LinkMapGuard {
         _r_debug.lock().state = RTLDState::RtConsistent;
         _dl_debug_state();
     }
+}
+
+/// Get current exe path for debugging. Intentionally leaking memory.
+pub fn read_exe_path() -> Option<CStr<'static>> {
+    use crate::platform::{Pal, Sys};
+
+    let mut exe_buf = [0u8; 4096];
+    let exe_len = exe_buf.len() - 1;
+    let exe_len = Sys::self_exe(&mut exe_buf[..exe_len]).ok()?;
+    if exe_len == 0 {
+        return None;
+    }
+
+    let exe_name: &'static [u8] = Box::leak(Box::from(&exe_buf[..=exe_len]));
+    CStr::from_bytes_with_nul(exe_name).ok()
 }
 
 /*

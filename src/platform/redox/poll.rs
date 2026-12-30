@@ -1,16 +1,32 @@
 use crate::{
+    cxa,
     error::{Errno, Result},
     header::{bits_sigset_t::sigset_t, errno, poll},
     platform::{Sys, types::c_int},
 };
 use alloc::vec::Vec;
-use core::{cell::Cell, mem::size_of};
+use core::{cell::Cell, ffi::c_void, mem::size_of, ptr};
 use redox_protocols::protocol::O_CLOEXEC;
 use syscall::{Event, EventFlags, O_NONBLOCK};
 
-// TODO: close on thread exit?
 #[thread_local]
 static CACHED_EVENT_FD: Cell<Option<usize>> = Cell::new(None);
+
+extern "C" fn destruct_poll_event2(_: *mut c_void) {
+    if let Some(fd) = CACHED_EVENT_FD.take()
+        && let Err(e) = redox_rt::sys::close(fd)
+    {
+        log::warn!("destruct_poll_event({}) did not succeed: {e:?}", fd);
+    }
+}
+
+extern "C" fn destruct_poll_event() {
+    if let Some(fd) = CACHED_EVENT_FD.take()
+        && let Err(e) = redox_rt::sys::close(fd)
+    {
+        log::warn!("destruct_poll_event({}) did not succeed: {e:?}", fd);
+    }
+}
 
 impl Sys {
     /// Wrapper to use epoll for poll
@@ -24,8 +40,7 @@ impl Sys {
             (poll::POLLOUT, EventFlags::EVENT_WRITE),
             (poll::POLLERR, EventFlags::EVENT_ERR),
             (poll::POLLHUP, EventFlags::EVENT_HUP),
-            // TODO: EventFlags::EVENT_NVAL
-            (poll::POLLNVAL, EventFlags::from_bits_retain(16)),
+            (poll::POLLNVAL, EventFlags::EVENT_NVAL),
             // TODO: 5 remaining poll flags...
         ];
 
@@ -35,6 +50,12 @@ impl Sys {
                 let ep =
                     redox_rt::sys::open_into_upper("/scheme/event", syscall::O_RDWR | O_CLOEXEC)?;
                 CACHED_EVENT_FD.set(Some(ep));
+                cxa::__cxa_thread_atexit_impl(
+                    destruct_poll_event2,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                crate::header::pthread::pthread_atfork(None, None, Some(destruct_poll_event));
                 ep
             }
         };
@@ -72,12 +93,19 @@ impl Sys {
                 }
             }
 
-            buf_slice[input_idx] = Event {
-                id: pfd.fd as usize,
-                flags,
-                data: original_idx,
-            };
-            input_idx += 1;
+            let fd = pfd.fd as usize;
+            if let Some(existing) = buf_slice[..input_idx].iter_mut().find(|e| e.id == fd) {
+                // unlike epoll, poll allows two entries using the same fd
+                existing.flags |= flags;
+                existing.data = fds.len();
+            } else {
+                buf_slice[input_idx] = Event {
+                    id: fd,
+                    flags,
+                    data: original_idx,
+                };
+                input_idx += 1;
+            }
         }
 
         if timeout >= 0 {
@@ -122,7 +150,21 @@ impl Sys {
 
         let event_read = bytes_read / size_of::<Event>();
         let event_buf = &buf_slice[input_idx..input_idx + event_read];
+        let always_mask = poll::POLLERR | poll::POLLHUP | poll::POLLNVAL;
         let mut count = 0;
+
+        let mut apply = |pfd: &mut poll::pollfd, flags: EventFlags| {
+            let was_empty = pfd.revents == 0;
+            let allowed = pfd.events | always_mask;
+            for (p, ep) in &event_map {
+                if (allowed & p) != 0 && flags.contains(*ep) {
+                    pfd.revents |= *p;
+                }
+            }
+            if was_empty && pfd.revents != 0 {
+                count += 1;
+            }
+        };
 
         for event in event_buf {
             if event.id == syscall::EVENT_TIMEOUT_ID {
@@ -131,14 +173,12 @@ impl Sys {
 
             let original_idx = event.data;
             if let Some(pfd) = fds.get_mut(original_idx) {
-                for (p, ep) in &event_map {
-                    if event.flags.contains(*ep) {
-                        pfd.revents |= *p;
+                apply(pfd, event.flags);
+            } else {
+                for pfd in fds.iter_mut() {
+                    if pfd.fd >= 0 && pfd.fd as usize == event.id {
+                        apply(pfd, event.flags);
                     }
-                }
-
-                if pfd.revents > 0 {
-                    count += 1;
                 }
             }
         }

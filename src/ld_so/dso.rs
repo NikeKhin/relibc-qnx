@@ -13,7 +13,7 @@ use object::{
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::tcb::Tcb;
 use super::{
-    debug::{_r_debug, RTLDDebug},
+    debug::_r_debug,
     linker::{__plt_resolve_trampoline, GLOBAL_SCOPE, Resolve, Scope, Symbol},
     tcb::Master,
 };
@@ -21,7 +21,10 @@ use crate::{
     c_str::CStr,
     header::{dl_tls::__tls_get_addr, sys_mman},
     ld_so::debug::LinkMapGuard,
-    platform::{Pal, Sys, types::c_void},
+    platform::{
+        Pal, Sys,
+        types::{c_void, dev_t, ino_t},
+    },
 };
 use alloc::{
     boxed::Box,
@@ -158,6 +161,8 @@ pub(super) struct Dynamic<'data> {
     symbols: &'data [Sym],
     explicit_addend: bool,
     pltrelsz: usize,
+    flags: u32,
+    flags_1: u32,
 }
 
 impl<'data> Dynamic<'data> {
@@ -368,7 +373,7 @@ impl Drop for MemoryMapHandle {
     }
 }
 
-/// Use to represent a library as well as all the symbols that is loaded withen it.
+/// Use to represent a library as well as all the symbols that is loaded within it.
 pub struct DSO {
     pub name: String,
     pub path_c: CString,
@@ -377,11 +382,13 @@ pub struct DSO {
     pub entry_point: usize,
     pub base: *const u8,
     pub mmap: Option<MemoryMapHandle>,
+    pub mmap_symbols: Option<MemoryMapHandle>,
     pub link: Option<LinkMapGuard>,
     pub tls_module_id: usize,
     pub tls_offset: usize,
     pub phdrs: *const ProgramHeader,
     pub phnum: usize,
+    pub dev_ino: Option<(dev_t, ino_t)>,
 
     pub(super) dynamic: Dynamic<'static>,
 
@@ -391,6 +398,8 @@ pub struct DSO {
 
     /// Whether this DSO *and* its dependencies have been successfully loaded.
     is_ready: AtomicBool,
+    /// Whether this DSO have been loaded with [`Resolve::Now`].
+    is_resolved_now: AtomicBool,
 
     /// Is this DSO for ld.so?
     is_me: bool,
@@ -398,6 +407,7 @@ pub struct DSO {
 
 impl DSO {
     #[expect(clippy::not_unsafe_ptr_arg_deref, reason = "see FIXME note")]
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub fn from_raw(
         base: *const u8,
         dyns: &[Dyn],
@@ -405,6 +415,8 @@ impl DSO {
         id: usize,
         tls_module_id: usize,
         tls_offset: usize,
+        link: Option<LinkMapGuard>,
+        mmap_symbols: Option<MemoryMapHandle>,
     ) -> (Self, Master) {
         // FIXME: What should `path` be set to?
         // FIXME: this function and `parse_dynamic` should be unsafe.
@@ -429,51 +441,62 @@ impl DSO {
                         .expect("always within bounds"),
                     segment_size: memsz,
                     offset: (tls_offset + memsz).next_multiple_of(align),
+                    dlopened: false,
                 }
             })
             .unwrap();
 
-        (
-            Self {
-                name: String::from("libc.so.6"),
-                // TODO: actually resolve the path to libc
-                path_c: CString::from_str("/lib/libc.so.6").unwrap(),
-                id,
-                tls_offset: tcb_master.offset,
-                tls_module_id,
-                // TODO: add libc to DT_DEBUG
-                link: None,
-                phdrs: phdrs.as_ptr(),
-                phnum: phdrs.len(),
-                dlopened: false,
-                entry_point: 0,
-                base,
-                mmap: None,
-                dynamic,
-                scope: spin::Once::new(),
-                pie: true,
-                is_ready: AtomicBool::new(false),
-                is_me: true,
-            },
-            tcb_master,
-        )
+        // TODO: actually resolve the path to libc
+        let path = "/lib/libc.so.6";
+        let dso = Self {
+            name: String::from("libc.so.6"),
+            path_c: CString::from_str(path).unwrap(),
+            id,
+            tls_offset: tcb_master.offset,
+            tls_module_id,
+            link,
+            mmap_symbols,
+            phdrs: phdrs.as_ptr(),
+            phnum: phdrs.len(),
+            dlopened: false,
+            dev_ino: None,
+            entry_point: 0,
+            base,
+            mmap: None,
+            dynamic,
+            scope: spin::Once::new(),
+            pie: true,
+            is_ready: AtomicBool::new(false),
+            is_resolved_now: AtomicBool::new(false),
+            is_me: true,
+        };
+
+        (dso, tcb_master)
     }
 
+    /// # Errors
+    ///
+    /// - `data` failed to parse as raw ELF file data.
+    /// - `path` failed to parse as a `CString`.
+    /// - mmap and copying failed.
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub fn new(
-        path: &str,
+        path_c: CString,
         data: &[u8],
         base_addr: Option<usize>,
         dlopened: bool,
+        load_symbols: bool,
         id: usize,
         tls_module_id: usize,
         tls_offset: usize,
+        dev_ino: (dev_t, ino_t),
     ) -> Result<(DSO, Option<Master>, Vec<ProgramHeader>), String> {
         let elf = ElfFile::parse(data).map_err(|err| err.to_string())?;
 
-        let path_c = CString::new(path).map_err(|err| err.to_string())?;
+        let path = path_c.to_str().map_err(|err| err.to_string())?;
         let path_cc = CStr::borrow(&path_c);
         let (mmap, link_guard, tcb_master, dynamic) =
-            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, tls_offset)?;
+            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, tls_offset, dlopened)?;
 
         let name = match dynamic.soname {
             Some(soname) => soname,
@@ -495,7 +518,7 @@ impl DSO {
         let phnum = elf.elf_header().e_phnum(object::NativeEndian) as usize;
         let phdrs_ptr = unsafe { mmap.as_ptr().add(phoff) }.cast();
 
-        let dso = DSO {
+        let mut dso = DSO {
             name,
             path_c,
             id,
@@ -507,6 +530,8 @@ impl DSO {
 
             base: mmap.as_ptr(),
             mmap: Some(mmap),
+            mmap_symbols: None,
+            dev_ino: Some(dev_ino),
 
             tls_module_id: if tcb_master.is_some() {
                 tls_module_id
@@ -519,8 +544,13 @@ impl DSO {
             dynamic,
             scope: spin::Once::new(),
             is_ready: AtomicBool::new(false),
+            is_resolved_now: AtomicBool::new(false),
             is_me: false,
         };
+
+        if load_symbols {
+            dso.mmap_symbols = dso.map_debug_symbols(&elf, data);
+        }
 
         Ok((dso, tcb_master, elf.elf_program_headers().to_vec()))
     }
@@ -659,6 +689,7 @@ impl DSO {
         data: &'a [u8],
         base_addr: Option<usize>,
         tls_offset: usize,
+        dlopened: bool,
     ) -> Result<
         (
             MemoryMapHandle,
@@ -834,6 +865,7 @@ impl DSO {
                             .expect("always within bounds"),
                         segment_size: memsz,
                         offset: (tls_offset + memsz).next_multiple_of(align),
+                        dlopened,
                     });
                     log::trace!("  tcb master {:x?}", tcb_master);
                 }
@@ -859,8 +891,11 @@ impl DSO {
             // FIXME: cleanup
             let (ph, _) = dynamic;
             let vaddr = usize::try_from(ph.p_vaddr(endian)).expect("always within bounds");
-            let bytes: [u8; size_of::<Dyn>() / 2] =
-                ((&raw const _r_debug).cast::<*const RTLDDebug>() as usize).to_ne_bytes();
+            let rdebug_addr = {
+                let guard = _r_debug.lock();
+                (&raw const *guard).addr()
+            };
+            let bytes: [u8; size_of::<Dyn>() / 2] = rdebug_addr.to_ne_bytes();
             let start = if is_pie_enabled(elf) {
                 vaddr + i * size_of::<Dyn>() + size_of::<Dyn>() / 2
             } else {
@@ -885,6 +920,69 @@ impl DSO {
             tcb_master,
             parsed_dynamic,
         ))
+    }
+
+    fn map_debug_symbols(&mut self, elf: &ElfFile<'_>, data: &[u8]) -> Option<MemoryMapHandle> {
+        let link = self.link.as_mut()?;
+        Self::map_debug_symbols_raw(link, elf, data)
+    }
+
+    pub(crate) fn map_debug_symbols_raw(
+        link: &mut LinkMapGuard,
+        elf: &ElfFile<'_>,
+        data: &[u8],
+    ) -> Option<MemoryMapHandle> {
+        use object::read::elf::SectionHeader as _;
+
+        let endian = elf.endian();
+        let sections = elf.elf_section_table();
+        let (symtab_sh, strtab_sh) = sections.iter().find_map(|sh| {
+            if sh.sh_type(endian) == elf::SHT_SYMTAB {
+                let link = object::SectionIndex(sh.sh_link(endian) as usize);
+                sections.section(link).ok().map(|strtab| (sh, strtab))
+            } else {
+                None
+            }
+        })?;
+
+        let symtab = symtab_sh.data(endian, data).ok()?;
+        let strtab = strtab_sh.data(endian, data).ok()?;
+        let total = symtab.len().checked_add(strtab.len())?;
+        if total == 0 {
+            return None;
+        }
+
+        let page_size = Sys::getpagesize();
+        let map_size = total.next_multiple_of(page_size);
+        let ptr = unsafe {
+            Sys::mmap(
+                core::ptr::null_mut(),
+                map_size,
+                sys_mman::PROT_READ | sys_mman::PROT_WRITE,
+                sys_mman::MAP_ANONYMOUS | sys_mman::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        }
+        .ok()?;
+
+        unsafe {
+            let base = ptr.cast::<u8>();
+            core::ptr::copy_nonoverlapping(symtab.as_ptr(), base, symtab.len());
+            core::ptr::copy_nonoverlapping(strtab.as_ptr(), base.add(symtab.len()), strtab.len());
+            let _ = Sys::mprotect(ptr, map_size, sys_mman::PROT_READ);
+        }
+
+        let symtab_addr = ptr.addr();
+        let symtab_count = symtab.len() / size_of::<crate::ld_so::dso::Sym>();
+        let strtab_addr = symtab_addr + symtab.len();
+
+        unsafe { link.add_symtab(symtab_addr, symtab_count, strtab_addr) };
+
+        Some(MemoryMapHandle {
+            ptr: ptr.cast::<u8>(),
+            size: map_size,
+        })
     }
 
     pub fn find_bounds(&self, phdrs: &[ProgramHeader]) -> (usize, usize) {
@@ -935,6 +1033,8 @@ impl DSO {
         let mut explicit_addend = None;
         let mut pltrelsz = None;
         let mut debug = None;
+        let mut flags = 0;
+        let mut flags_1 = 0;
         let mut symtab_ptr = None;
         let (mut rel_ptr, mut rel_len) = (None, None);
         let (mut relr_ptr, mut relr_len) = (None, None);
@@ -1025,7 +1125,7 @@ impl DSO {
                 }
 
                 elf::DT_PLTGOT => {
-                    got = Some(NonNull::new(ptr as *mut usize).expect("DT_PLTGOT is NULL"));
+                    got = Some(NonNull::new(ptr as *mut usize).expect("DT_PLTGOT is never NULL"));
                 }
 
                 elf::DT_NEEDED => needed.push(entry),
@@ -1076,11 +1176,18 @@ impl DSO {
                     assert_eq!(val_usize, size_of::<Sym>());
                 }
 
+                elf::DT_BIND_NOW => flags |= elf::DF_BIND_NOW,
+                elf::DT_SYMBOLIC => flags |= elf::DF_SYMBOLIC,
+                elf::DT_TEXTREL => flags |= elf::DF_TEXTREL,
+                elf::DT_FLAGS => flags |= u32::try_from(val).expect("DT_FLAGS constants is u32"),
+                elf::DT_FLAGS_1 => {
+                    flags_1 |= u32::try_from(val).expect("DT_FLAGS_1 constants is u32")
+                }
                 _ => {}
             }
         }
 
-        let hash_table = hash_table.expect("either DT_GNU_HASH and/or DT_HASH mut be present");
+        let hash_table = hash_table.expect("either DT_GNU_HASH and/or DT_HASH must be present");
 
         let strtab_offset = strtab_offset.expect("DT_STRTAB must be present");
         let strtab_size = strtab_size.expect("DT_STRSZ must be present");
@@ -1176,6 +1283,8 @@ impl DSO {
                 relr,
                 explicit_addend: explicit_addend.unwrap_or_default(),
                 pltrelsz: pltrelsz.unwrap_or_default(),
+                flags,
+                flags_1,
             },
             debug,
         ))
@@ -1353,9 +1462,25 @@ impl DSO {
         Ok(())
     }
 
-    fn lazy_relocate(&self, global_scope: &Scope, resolve: Resolve) -> object::Result<()> {
+    pub fn is_requesting_bind_now(&self) -> bool {
+        // TODO: Handle more DF flags
+        (self.dynamic.flags & elf::DF_BIND_NOW != 0) || (self.dynamic.flags_1 & elf::DF_1_NOW != 0)
+    }
+
+    pub fn lazy_relocate(&self, global_scope: &Scope, mut resolve: Resolve) -> object::Result<()> {
+        if self.is_requesting_bind_now() {
+            resolve = Resolve::Now;
+        }
+
+        if resolve == Resolve::Now && self.is_resolved_now.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
         let Some(got) = self.got() else {
             assert_eq!(self.dynamic.jmprel, 0);
+            if resolve == Resolve::Now {
+                self.is_resolved_now.store(true, Ordering::Release);
+            }
             return Ok(());
         };
 
@@ -1437,6 +1562,10 @@ impl DSO {
                     )
                 }
             }
+        }
+
+        if resolve == Resolve::Now {
+            self.is_resolved_now.store(true, Ordering::Release);
         }
 
         Ok(())

@@ -853,10 +853,12 @@ fn datetime_to_tm(local_time: &DateTime<Tz>) -> tm {
     let tm_gtoff = offset.fix().local_minus_utc();
     t.tm_gmtoff = tm_gtoff;
 
+    // Needs to be declared outside `tm_zone` block or it gets dropped and
+    // creates a dangling pointer causing use-after-free
+    let cstr = CString::new(tz).expect("shouldn't contain null bytes");
     let tm_zone = {
         let mut timezone_names = TIMEZONE_NAMES.lock();
         timezone_names.get_or_init(BTreeSet::new);
-        let cstr = CString::new(tz).expect("shouldn't contain null bytes");
         timezone_names
             .get_mut()
             .expect("already initialised")
@@ -946,6 +948,12 @@ const fn blank_tm() -> tm {
     }
 }
 
+/// Convert a `timespec` from realtime to monotonic.
+///
+/// # Errors
+///
+/// - `ETIMEDOUT` if calculating delta between `abstime` and realtime fails.
+/// - `ENOMEM` if calculating relative between monotonic and delta fails.
 pub(crate) fn timespec_realtime_to_monotonic(abstime: &timespec) -> Result<timespec, Errno> {
     let mut realtime = timespec::default();
     unsafe { clock_gettime(CLOCK_REALTIME, &raw mut realtime) };

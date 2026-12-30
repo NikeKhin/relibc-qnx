@@ -7,8 +7,9 @@ use core::num::NonZeroU64;
 use crate::{
     c_str::CStr,
     error::ResultExt,
+    header::errno::ENOENT,
     platform::{
-        Pal, Sys,
+        ERRNO, Pal, Sys,
         types::{c_char, c_int, c_short, c_ulonglong, mode_t, off_t, pid_t},
     },
 };
@@ -61,6 +62,8 @@ pub const F_UNLCK: c_int = 2;
 // }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/creat.html>.
+///
+/// Creates a new file or rewrites an existing one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
     unsafe { open(path, O_WRONLY | O_CREAT | O_TRUNC, mode) }
@@ -141,6 +144,10 @@ pub unsafe extern "C" fn open(path: *const c_char, oflag: c_int, mut __valist: .
         0
     };
 
+    if path.is_null() {
+        ERRNO.set(ENOENT);
+        return -1;
+    }
     let path = unsafe { CStr::from_ptr(path) };
     Sys::openat(AT_FDCWD, path, oflag, mode).or_minus_one_errno()
 }
@@ -171,6 +178,10 @@ pub unsafe extern "C" fn openat(
         0
     };
 
+    if path.is_null() {
+        ERRNO.set(ENOENT);
+        return -1;
+    }
     let path = unsafe { CStr::from_ptr(path) };
     Sys::openat(fd, path, oflag, mode).or_minus_one_errno()
 }
