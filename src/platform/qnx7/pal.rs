@@ -623,6 +623,28 @@ impl Pal for Sys {
         kernel::sched_yield()
     }
 
+    fn self_exe(out: &mut [u8]) -> Result<usize> {
+        // QNX exposes the executable name as a file, including a trailing
+        // NUL. The linker expects the length without that terminator.
+        let file = crate::fs::File::new(Self::open(
+            c"/proc/self/exefile".into(),
+            fcntl::O_RDONLY | fcntl::O_CLOEXEC,
+            0,
+        )?);
+        let mut used = 0;
+        while used < out.len() {
+            let n = Self::read(file.fd, &mut out[used..])?;
+            if n == 0 {
+                break;
+            }
+            if let Some(end) = out[used..used + n].iter().position(|&b| b == 0) {
+                return Ok(used + end);
+            }
+            used += n;
+        }
+        Ok(used)
+    }
+
     unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()> {
         proc::setgroups(size, list)
     }
@@ -684,6 +706,24 @@ impl Pal for Sys {
         ovalue: Option<Out<itimerspec>>,
     ) -> Result<()> {
         time::timer_settime(timerid, flags, value, ovalue)
+    }
+
+    // QNX timer IDs cannot be read or polled as file descriptors.
+    fn timerfd_create(_clock_id: clockid_t, _flags: c_int) -> Result<c_int> {
+        Err(Errno(ENOSYS))
+    }
+
+    fn timerfd_gettime(_fd: c_int) -> Result<itimerspec> {
+        Err(Errno(ENOSYS))
+    }
+
+    fn timerfd_settime(
+        _fd: c_int,
+        _flags: c_int,
+        _new_value: &itimerspec,
+        _old_value: Option<Out<itimerspec>>,
+    ) -> Result<()> {
+        Err(Errno(ENOSYS))
     }
 
     fn umask(mask: mode_t) -> mode_t {

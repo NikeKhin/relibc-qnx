@@ -438,7 +438,7 @@ impl PalSocket for Sys {
         int_devctl(socket, subcode::LISTEN, backlog)
     }
 
-    fn accept(socket: c_int, address_dst: Option<&mut [u8]>) -> Result<(c_int, socklen_t)> {
+    fn accept(socket: c_int, address_dst: Option<Out<[u8]>>) -> Result<(c_int, socklen_t)> {
         let accepted = io::openfd(socket, fcntl::O_RDWR, openfd::ACCEPT)?;
         let Some(dst) = address_dst else {
             return Ok((accepted, 0));
@@ -456,13 +456,13 @@ impl PalSocket for Sys {
         }
     }
 
-    fn getsockname(socket: c_int, address_dst: &mut [u8]) -> Result<socklen_t> {
+    fn getsockname(socket: c_int, address_dst: Out<[u8]>) -> Result<socklen_t> {
         let mut addr = [0u8; SOCKADDR_MAX];
         let n = query_addr(socket, subcode::GETSOCKNAME, &mut addr)?;
         Ok(sk::sockaddr_from_kernel(&addr[..n], address_dst) as socklen_t)
     }
 
-    fn getpeername(socket: c_int, address_dst: &mut [u8]) -> Result<socklen_t> {
+    fn getpeername(socket: c_int, address_dst: Out<[u8]>) -> Result<socklen_t> {
         let mut addr = [0u8; SOCKADDR_MAX];
         let n = query_addr(socket, subcode::GETPEERNAME, &mut addr)?;
         Ok(sk::sockaddr_from_kernel(&addr[..n], address_dst) as socklen_t)
@@ -507,7 +507,7 @@ impl PalSocket for Sys {
         let mut addr = [0u8; SOCKADDR_MAX];
         // SAFETY: as above.
         let (n, addr_len) = unsafe { recv_data(socket, data, len, flags, Some(&mut addr)) }?;
-        let full = sk::sockaddr_from_kernel(&addr[..addr_len], dst);
+        let full = sk::sockaddr_from_kernel(&addr[..addr_len], Out::from_mut(dst));
         Ok((n, full as socklen_t))
     }
 
@@ -597,8 +597,9 @@ impl PalSocket for Sys {
         hdr.msg_namelen = if hdr.msg_name.is_null() {
             0
         } else {
+            // SAFETY: recvmsg's caller provides msg_namelen writable bytes.
             let dst = unsafe {
-                core::slice::from_raw_parts_mut(hdr.msg_name.cast::<u8>(), hdr.msg_namelen as usize)
+                Out::from_raw_parts(hdr.msg_name.cast::<u8>(), hdr.msg_namelen as usize)
             };
             sk::sockaddr_from_kernel(&addr[..addr_len], dst) as socklen_t
         };

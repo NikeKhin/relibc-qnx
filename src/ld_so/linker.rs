@@ -584,6 +584,8 @@ impl Linker {
             self.next_object_id,
             self.next_tls_module_id,
             0,
+            self.me.link.take(),
+            self.me.mmap_symbols.take(),
         );
         self.tls_size = master.offset;
         self.next_tls_module_id += 1;

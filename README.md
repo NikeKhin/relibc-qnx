@@ -147,6 +147,7 @@ On a QNX target:
 - Both releases build and pass the smoke, relocation and link checks. On-target testing is in progress; QNX 8.0 has not run on hardware yet.
 - The target specs enable ARMv8.1's LSE atomics (`+lse`), so relibc needs an ARMv8.1-A or later core.
 - `epoll`, `poll`, `ppoll`, `select` and `pselect` report `ENOSYS`. Neutrino has no `epoll`, and its native mechanism, `ionotify`, isn't used yet.
+- `timerfd_create`, `timerfd_gettime` and `timerfd_settime` report `ENOSYS`. POSIX timers remain available through `timer_create` and related functions.
 - `ptrace` reports `ENOSYS`, and so does `brk`, since Neutrino has no program break.
 - On QNX 7.1, `sigaltstack()` can't install an alternate signal stack.
 - On QNX 8.0, `posix_spawn()` and the `exec` functions report `ENOSYS` until spawning through `_PROC_POSIX_SPAWN` is implemented.

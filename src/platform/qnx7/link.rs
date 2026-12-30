@@ -119,6 +119,8 @@ unsafe fn adopt_for_dlopen(phdrs: &'static [ProgramHeader], bias: usize) {
         base: ptr::without_provenance(bias),
         phdrs,
         dyns: dyns.leak(),
+        link: None,
+        mmap_symbols: None,
     };
     let mut linker = Linker::new(me, Config::from_env(&linker_environment()));
     linker.adopt_static_program();

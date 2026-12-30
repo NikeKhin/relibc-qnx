@@ -13,6 +13,7 @@ use crate::{
         netinet_in as re_in, netinet_tcp as re_tcp,
         sys_socket::constants as re,
     },
+    out::Out,
     platform::{sys::version::sock, types::c_int},
 };
 
@@ -173,7 +174,7 @@ pub fn sockaddr_to_kernel(src: &[u8], dst: &mut [u8; SOCKADDR_MAX]) -> Result<us
 
 /// Rewrites an address from the stack into relibc's layout, truncated to
 /// `dst`, and returns its full length as POSIX reports it.
-pub fn sockaddr_from_kernel(src: &[u8], dst: &mut [u8]) -> usize {
+pub fn sockaddr_from_kernel(src: &[u8], mut dst: Out<[u8]>) -> usize {
     if src.len() < 2 {
         return 0;
     }
@@ -185,8 +186,7 @@ pub fn sockaddr_from_kernel(src: &[u8], dst: &mut [u8]) -> usize {
     let mut out = [0u8; SOCKADDR_MAX];
     out[..2].copy_from_slice(&family.to_ne_bytes());
     out[2..len].copy_from_slice(&src[2..len]);
-    let n = len.min(dst.len());
-    dst[..n].copy_from_slice(&out[..n]);
+    dst.copy_common_length_from_slice(&out[..len]);
     len
 }
 

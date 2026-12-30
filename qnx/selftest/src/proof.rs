@@ -183,6 +183,7 @@ unsafe extern "C" {
     fn timer_settime(id: usize, flags: c_int, new: *const Itimerspec, old: *mut Itimerspec) -> c_int;
     fn timer_gettime(id: usize, cur: *mut Itimerspec) -> c_int;
     fn timer_delete(id: usize) -> c_int;
+    fn timerfd_create(clock: c_int, flags: c_int) -> c_int;
     fn setitimer(which: c_int, new: *const Itimerval, old: *mut Itimerval) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn flock(fd: c_int, op: c_int) -> c_int;
@@ -195,6 +196,7 @@ unsafe extern "C" {
     fn connect(fd: c_int, addr: *const SockaddrIn, len: u32) -> c_int;
     fn accept(fd: c_int, addr: *mut SockaddrIn, len: *mut u32) -> c_int;
     fn getsockname(fd: c_int, addr: *mut SockaddrIn, len: *mut u32) -> c_int;
+    fn getpeername(fd: c_int, addr: *mut SockaddrIn, len: *mut u32) -> c_int;
     fn setsockopt(fd: c_int, level: c_int, name: c_int, val: *const c_void, len: u32) -> c_int;
     fn getsockopt(fd: c_int, level: c_int, name: c_int, val: *mut c_void, len: *mut u32) -> c_int;
     fn send(fd: c_int, buf: *const u8, n: usize, flags: c_int) -> isize;
@@ -538,6 +540,15 @@ fn waits() {
 }
 
 fn timers() {
+    proof!("timerfd_create reports ENOSYS", {
+        let fd = unsafe { timerfd_create(CLOCK_MONOTONIC, 0) };
+        let err = errno();
+        if fd >= 0 {
+            unsafe { close(fd) };
+        }
+        set(i64::from(err), i64::from(fd));
+    }, |e, fd| fd == -1 && e == i64::from(ENOSYS), "errno");
+
     proof!("timer_settime TIMER_ABSTIME", {
         let mut ev = Sigevent {
             value: 0,
@@ -785,6 +796,14 @@ fn sockets() {
         R.store(i64::from(peer.family) | (i64::from(a) << 16), Ordering::SeqCst);
     }, |v, ok| v & 0xffff == i64::from(AF_INET) && ok == 1, "family|fd<<16");
     let a = (R.load(Ordering::SeqCst) >> 16) as c_int;
+
+    proof!("getpeername: short buffer, full length", {
+        let mut peer = SockaddrIn::default();
+        let mut len = 2u32; // Only the address family fits.
+        let rc = unsafe { getpeername(c, &mut peer, &mut len) };
+        let ok = rc == 0 && peer.family == AF_INET && peer.port == 0 && peer.addr == 0;
+        set(i64::from(len), i64::from(ok));
+    }, |len, ok| len == 16 && ok == 1, "length");
 
     proof!("SO_TYPE and SO_ERROR", {
         set(i64::from(int_opt(c, SOL_SOCKET, SO_TYPE)), i64::from(int_opt(c, SOL_SOCKET, SO_ERROR)));
